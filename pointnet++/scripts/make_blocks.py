@@ -2,20 +2,13 @@ import laspy
 import numpy as np
 import os
 import argparse
-from pathlib import Path
+import glob as _glob
 
-# ASPRS -> our 6 classes (0..5). Anything else -> -1 (dropped).
 CLASS_MAP = {
-    2: 0,   # ground
-    3: 1,   # low veg
-    4: 2,   # medium veg
-    5: 3,   # high veg
-    13: 4,  # platform
-    14: 5,  # building
-    15: 6,  # aguada
+    2: 0, 3: 1, 4: 2, 5: 3, 13: 4, 14: 5, 15: 6,
 }
-NUM_CLASSES = 7
 IGNORE = -1
+
 
 def load_laz(path):
     las = laspy.read(path)
@@ -26,56 +19,82 @@ def load_laz(path):
         labels[cls == asprs] = new
     return xyz, labels
 
+
 def block_sample(xyz, labels, block=10.0, stride=5.0, n_points=8192, min_points=256):
-    xmin, ymin = xyz[:, 0].min(), xyz[:, 1].min()
-    xmax, ymax = xyz[:, 0].max(), xyz[:, 1].max()
+    # Assign each point to its grid cell once (instead of re-masking per cell)
+    cx = np.floor(xyz[:, 0] / block).astype(np.int64)
+    cy = np.floor(xyz[:, 1] / block).astype(np.int64)
+
+    # Drop unlabelled points early
+    keep = labels != IGNORE
+    xyz = xyz[keep]; labels = labels[keep]
+    cx = cx[keep]; cy = cy[keep]
+
+    # Group points by cell using lexsort (fast, no per-cell masking)
+    key = cx * 1_000_000 + cy
+    order = np.argsort(key, kind="stable")
+    key = key[order]
+    xyz = xyz[order]; labels = labels[order]
+
+    # Find cell boundaries
+    uniq, starts = np.unique(key, return_index=True)
+    ends = np.append(starts[1:], len(key))
+
     out = []
-    bx = 0
-    x = xmin
-    while x < xmax:
-        y = ymin
-        by = 0
-        while y < ymax:
-            m = (xyz[:, 0] >= x) & (xyz[:, 0] < x + block) & \
-                (xyz[:, 1] >= y) & (xyz[:, 1] < y + block)
-            idx = np.where(m)[0]
-            if len(idx) >= min_points:
-                # drop points that have no mapped label
-                idx = idx[labels[idx] != IGNORE]
-                if len(idx) >= min_points:
-                    if len(idx) >= n_points:
-                        sel = np.random.choice(idx, n_points, replace=False)
-                    else:
-                        sel = np.random.choice(idx, n_points, replace=True)
-                    out.append(((x, y), xyz[sel], labels[sel]))
-            y += stride
-            by += 1
-        x += stride
-        bx += 1
+    for i, (start, end) in enumerate(zip(starts, ends)):
+        cnt = end - start
+        if cnt < min_points:
+            continue
+        idx = np.arange(start, end)
+        if cnt >= n_points:
+            sel = np.random.choice(idx, n_points, replace=False)
+        else:
+            sel = np.random.choice(idx, n_points, replace=True)
+        cell_x = cx[order[start]] * block
+        cell_y = cy[order[start]] * block
+        out.append(((cell_x, cell_y), xyz[sel], labels[sel]))
     return out
+
+
+def process_file(path, out_dir, block, stride, n_points):
+    src = os.path.splitext(os.path.basename(path))[0]
+    print(f"Loading {src}: {path}", flush=True)
+    xyz, labels = load_laz(path)
+    print(f"  {len(xyz):,} points", flush=True)
+    blocks = block_sample(xyz, labels, block, stride, n_points)
+    print(f"  -> {len(blocks)} blocks", flush=True)
+    for (bx, by), p, l in blocks:
+        fn = os.path.join(out_dir, f"{src}_{bx:07.1f}_{by:07.1f}.npz".replace(".", "p"))
+        np.savez_compressed(fn, points=p, labels=l)
+    print(f"  saved {len(blocks)} blocks", flush=True)
+
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--arch", required=True)
-    ap.add_argument("--no_arch", required=True)
+    ap.add_argument("--laz", nargs="+", required=True)
     ap.add_argument("--out", required=True)
     ap.add_argument("--block", type=float, default=10.0)
     ap.add_argument("--stride", type=float, default=5.0)
     ap.add_argument("--n_points", type=int, default=8192)
+    ap.add_argument("--min_points", type=int, default=256)
     args = ap.parse_args()
 
     os.makedirs(args.out, exist_ok=True)
+    files = []
+    for pat in args.laz:
+        files.extend(sorted(_glob.glob(pat)))
+    files = sorted(set(files))
+    if not files:
+        raise SystemExit(f"No files matched: {args.laz}")
+    print(f"Processing {len(files)} files", flush=True)
 
-    for tag, path in [("arch", args.arch), ("no_arch", args.no_arch)]:
-        print(f"Loading {tag}: {path}")
-        xyz, labels = load_laz(path)
-        print(f"  {len(xyz):,} points")
-        blocks = block_sample(xyz, labels, args.block, args.stride, args.n_points)
-        print(f"  -> {len(blocks)} blocks")
-        for i, ((bx, by), p, l) in enumerate(blocks):
-            fn = os.path.join(args.out, f"{tag}_{bx:07.1f}_{by:07.1f}.npz".replace(".", "p"))
-            np.savez_compressed(fn, points=p, labels=l)
-        print(f"  saved {len(blocks)} blocks to {args.out}")
+    for i, f in enumerate(files, 1):
+        print(f"\n[{i}/{len(files)}]", flush=True)
+        try:
+            process_file(f, args.out, args.block, args.stride, args.n_points)
+        except Exception as e:
+            print(f"  ERROR on {f}: {type(e).__name__}: {e}", flush=True)
+
 
 if __name__ == "__main__":
     main()
